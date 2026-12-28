@@ -4,10 +4,13 @@ import os
 import re
 from datetime import datetime
 from decimal import Decimal as D, InvalidOperation
+from agent_service import ekstrak_nota_ai, buat_draf_po, putuskan_po, catat_log
 
 import flet as ft
 import flet_map as fm
 from pydantic import BaseModel, Field, ValidationError
+from database import Nota as DBNota, PO as DBPO, AuditLog as DBAuditLog, get_session, create_db_and_tables
+from sqlmodel import select
 
 # Bagian identitas aplikasi
 JUDUL_APP = "Margin Kedai"
@@ -188,27 +191,6 @@ def ekstrak_demo(teks_input: str) -> dict[str, str]:
     if len(parts) >= 3:
         hasil["supplier"] = parts[2]
     return hasil
-
-
-async def ekstrak_ai(teks_input: str, gambar: bytes | None) -> Nota:
-    """LLM hanya membaca nota. Perhitungan tetap dilakukan Python."""
-    from openai import AsyncOpenAI
-
-    isi = [{"type": "text", "text": "Ekstrak satu baris nota belanja bahan kedai kopi ini: " + teks_input}]
-    if gambar:
-        jenis = "png" if gambar.startswith(b"\x89PNG") else "jpeg"
-        url = f"data:image/{jenis};base64," + base64.b64encode(gambar).decode()
-        isi.append({"type": "image_url", "image_url": {"url": url}})
-    async with AsyncOpenAI() as klien:
-        hasil = await klien.chat.completions.parse(
-            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-            messages=[{"role": "user", "content": isi}],
-            response_format=Nota,
-        )
-    nota = hasil.choices[0].message.parsed
-    if nota is None:
-        raise ValueError("Model tidak mengembalikan data nota")
-    return nota
 
 
 # Bagian komponen UI
@@ -427,6 +409,18 @@ def main(page: ft.Page):
         "step_aktif": 1,
         "map_rev": 0,
     }
+    create_db_and_tables()
+    # Muat PO terakhir dari DB; kalau belum ada, agen bikin draf pertama
+    with next(get_session()) as session:
+        po = session.exec(select(DBPO).order_by(DBPO.id.desc())).first()
+        jml_log = len(session.exec(select(DBAuditLog)).all())
+    if po is None:
+        po = buat_draf_po("Kopi Robusta", "Roastery B", 10, HARGA_ROASTERY_B, ONGKIR_B)
+    if jml_log == 0:
+        catat_log("Snapshot awal bulan Desember 2026", "Sistem", "Baseline Robusta Rp120.000/kg", "Sistem")
+    st["po_id"] = po.id
+    st["po"] = po.status
+    st["qty"] = int(po.jumlah)
 
     menu = [
         ("Ringkasan", ft.Icons.HOME_OUTLINED, ft.Icons.HOME_ROUNDED, "Pantau margin menu kopi & rekomendasi bahan baku"),
@@ -439,6 +433,10 @@ def main(page: ft.Page):
     def toast(pesan, warna=TEAL):
         page.show_dialog(ft.SnackBar(ft.Text(pesan, color="#FFFFFF"), bgcolor=warna[0]))
 
+    def jml_nota():
+        with next(get_session()) as session:
+            return len(session.exec(select(DBNota)).all())
+        
     def bar_biaya(baris):
         maks = max((b[4] for b in baris), default=0) or 1
         hasil = []
@@ -1061,28 +1059,29 @@ def main(page: ft.Page):
         page.update()
 
     async def ekstrak(e):
-        if not os.getenv("OPENAI_API_KEY"):
-            d = ekstrak_demo(f_teks.value or "")
-            f_bahan.value = d["bahan"]
-            f_supplier.value = d["supplier"]
-            f_jumlah.value = d["jumlah"]
-            f_harga.value = d["harga_per_satuan"]
-            update_preview()
-            set_info("Mode demo: teks diekstrak secara lokal (OPENAI_API_KEY belum diatur).", WARN)
-        else:
-            set_info("Membaca nota dengan AI…", INFO)
+        if not (f_teks.value or "").strip() and not st["foto"]:
+            set_info("Masukkan teks nota atau unggah gambar terlebih dahulu.", WARN)
             page.update()
-            try:
-                n = await ekstrak_ai(f_teks.value or "", st["foto"])
-                for field, v in zip(isian, [n.bahan, n.supplier, n.jumlah, n.harga_per_satuan]):
-                    if field is f_harga:
-                        field.value = str(int(round(v)))
-                    else:
-                        field.value = str(v).replace(".", ",") if field is f_jumlah else str(v)
-                update_preview()
-                set_info("Ekstraksi selesai. Periksa kembali hasilnya sebelum disimpan.", GOOD)
-            except Exception as err:
-                set_info(f"Gagal membaca nota ({type(err).__name__}). Silakan isi manual.", BAD)
+            return
+
+        set_info("Agen sedang membaca nota...", INFO)
+        page.update()
+        
+        try:
+            # Panggil LLM dari agent_service.py
+            data = await ekstrak_nota_ai(f_teks.value or "")
+            
+            # Masukkan hasil AI ke form (Human in the Loop: user bisa koreksi)
+            f_bahan.value = data.get("bahan", "")
+            f_supplier.value = data.get("supplier", "")
+            f_jumlah.value = str(data.get("jumlah", ""))
+            f_harga.value = str(data.get("harga_per_satuan", ""))
+            
+            update_preview()
+            set_info("Ekstraksi AI selesai. Silakan periksa sebelum simpan.", GOOD)
+        except Exception as err:
+            set_info(f"Gagal ekstraksi: {str(err)}. Pastikan LM Studio aktif.", BAD)
+        
         page.update()
 
     def simpan(e):
@@ -1099,21 +1098,19 @@ def main(page: ft.Page):
             satuan = "L" if any(k in n.bahan.lower() for k in ("milk", "susu", "aren", "sirup")) else "kg"
             _, _, w_c, _ = evaluasi_harga(n.bahan, n.harga_per_satuan)
             lbl_st = "Tinggi" if w_c == BAD else ("Hemat" if w_c == GOOD else "Normal")
-            st["nota_list"].insert(
-                0,
-                {
-                    "waktu": datetime.now().strftime("%H:%M:%S"),
-                    "bahan": n.bahan,
-                    "supplier": n.supplier,
-                    "jumlah": f"{n.jumlah:g} {satuan}",
-                    "harga": rp(n.harga_per_satuan),
-                    "total": rp(tot),
-                    "status": lbl_st,
-                    "warna": w_c,
-                },
+            
+            # simpan ke database
+            db_nota = DBNota(
+                bahan=n.bahan, supplier=n.supplier, jumlah=float(n.jumlah),
+                satuan=satuan, harga_per_satuan=float(n.harga_per_satuan),
+                total=float(tot), status=lbl_st
             )
-            st["nota_page"] = 0
-            set_info(f"Nota tersimpan di sesi ini — Total: {rp(tot)}", GOOD)
+            with next(get_session()) as session:
+                session.add(db_nota)
+                session.commit()
+            # --------------------------
+
+            set_info(f"Nota tersimpan di database — Total: {rp(tot)}", GOOD)
             render()
             toast(f"Nota tersimpan, total {rp(tot)}")
         except InvalidOperation:
@@ -1126,6 +1123,8 @@ def main(page: ft.Page):
     def nota():
         hp = (page.width or 1200) < 800
         update_preview()
+        
+        # bagian upload
         zona_upload = ft.Container(
             ft.Column(
                 [
@@ -1156,7 +1155,21 @@ def main(page: ft.Page):
             spacing=2,
         )
 
-        semua = st["nota_list"] + DUMMY_NOTA_20
+        # ambil dari database
+        with next(get_session()) as session:
+            db_notas = session.exec(select(DBNota).order_by(DBNota.id.desc())).all()
+        
+        semua = [
+            {
+                "waktu": r.waktu, "bahan": r.bahan, "supplier": r.supplier,
+                "jumlah": f"{r.jumlah:g} {r.satuan}", "harga": rp(r.harga_per_satuan),
+                "total": rp(r.total), "status": r.status,
+                "warna": {"Tinggi": BAD, "Hemat": GOOD, "Normal": INFO}.get(r.status, INFO)
+            }
+            for r in db_notas
+        ]
+        # ---------------------------
+        
         q_low = (st["nota_q"] or "").strip().lower()
         terfilter = [
             r for r in semua
@@ -1306,7 +1319,7 @@ def main(page: ft.Page):
             card(
                 header_kartu(
                     f"Riwayat Nota ({len(semua)} data)",
-                    f"{len(st['nota_list'])} nota baru sesi ini · 20 nota contoh demo",
+                    f"{jml_nota()} nota tersimpan di database",
                     kanan=badge("Live check", TEAL),
                     icon=ft.Icons.HISTORY_ROUNDED,
                 ),
@@ -2024,7 +2037,9 @@ def main(page: ft.Page):
         hp = (page.width or 1200) < 800
         selesai = st["po"] != "Menunggu izin"
         status_w = WARN if not selesai else (GOOD if "Terkirim" in st["po"] else BAD)
-
+        with next(get_session()) as session:
+            po_db = session.get(DBPO, st["po_id"])
+        
         qty = gaya_input(
             "Jumlah Kopi Robusta (kg), min 10",
             str(st["qty"]),
@@ -2080,18 +2095,11 @@ def main(page: ft.Page):
         def putuskan(status):
             if st["po"] != "Menunggu izin":
                 return
-            st["po"] = status
+            po = putuskan_po(st["po_id"], setuju=("Terkirim" in status), kanal=kanal.value)
+            if po is None:
+                return
+            st["po"] = po.status
             st["editing_qty"] = False
-            st["log"].insert(
-                0,
-                [
-                    datetime.now().strftime("23 Des %H:%M"),
-                    f"PO-KOPI-001 · {st['qty']} kg Robusta",
-                    kanal.value,
-                    f"Total {rp(st['qty'] * HARGA_ROASTERY_B + ONGKIR_B)}",
-                    "Terkirim" if "Terkirim" in status else "Ditolak",
-                ],
-            )
             st["log_page"] = 0
             render()
 
@@ -2104,7 +2112,7 @@ def main(page: ft.Page):
             page.show_dialog(
                 ft.AlertDialog(
                     modal=True,
-                    title=ft.Text("Kirim PO-KOPI-001?"),
+                    title=ft.Text(f"Kirim {po_db.nomor_po}?"),
                     content=ft.Text(f"{st['qty']} kg ke Roastery B via {kanal.value}, total {lbl_total.value}."),
                     actions=[
                         ft.TextButton("Batal", on_click=lambda e: page.pop_dialog()),
@@ -2114,25 +2122,25 @@ def main(page: ft.Page):
             )
 
         def ulang(e):
-            st.update(po="Menunggu izin", verif=False)
+            po = buat_draf_po("Kopi Robusta", "Roastery B", 10, HARGA_ROASTERY_B, ONGKIR_B)
+            st.update(po="Menunggu izin", verif=False, po_id=po.id, qty=10)
             render()
 
         def toggle_ubah(e):
             st["editing_qty"] = not st["editing_qty"]
+            if not st["editing_qty"]:  # commit perubahan qty ke DB
+                with next(get_session()) as session:
+                    po = session.get(DBPO, st["po_id"])
+                    if po and po.status == "Menunggu izin":
+                        po.jumlah = float(st["qty"])
+                        po.total_harga = st["qty"] * HARGA_ROASTERY_B + ONGKIR_B
+                        session.add(po)
+                        session.commit()
             render()
 
         def verif(e):
             st["verif"] = True
-            st["log"].insert(
-                0,
-                [
-                    datetime.now().strftime("23 Des %H:%M"),
-                    "Verifikasi nota Robusta baru",
-                    "Sistem",
-                    "Margin pulih 45% → 48,3% (+3,3 pp)",
-                    "Terkirim",
-                ],
-            )
+            catat_log("Verifikasi nota Robusta baru", "Sistem", "Margin pulih 45% → 48,3% (+3,3 pp)", "Terkirim")
             st["log_page"] = 0
             toast("Verifikasi selesai — margin pulih ke 48,3%", GOOD)
             render()
@@ -2142,14 +2150,14 @@ def main(page: ft.Page):
 
         meta_po = grid(
             ft.Container(
-                ft.Column([teks("Nomor Dokumen", 11, MUT), teks("PO-KOPI-001", 13, INK, bold=True)], spacing=2),
+                ft.Column([teks("Nomor Dokumen", 11, MUT), teks(po_db.nomor_po, 13, INK, bold=True)], spacing=2),
                 col={"xs": 6, "sm": 4},
                 bgcolor="#F9F6F5",
                 border_radius=9,
                 padding=10,
             ),
             ft.Container(
-                ft.Column([teks("Tanggal Draf", 11, MUT), teks("23 Des 2026", 13, INK, bold=True)], spacing=2),
+                ft.Column([teks("Tanggal Draf", 11, MUT), teks(po_db.tanggal_dibuat, 13, INK, bold=True)], spacing=2),
                 col={"xs": 6, "sm": 4},
                 bgcolor="#F9F6F5",
                 border_radius=9,
@@ -2190,7 +2198,9 @@ def main(page: ft.Page):
             for lbl, beres, w in tahap_po
         ]
 
-        semua_log = st["log"] + DUMMY_LOG_20
+        with next(get_session()) as session:
+            logs = session.exec(select(DBAuditLog).order_by(DBAuditLog.id.desc())).all()
+        semua_log = [[r.waktu, r.aktivitas, r.sumber, r.detail, r.status] for r in logs]
         fl = st["log_filter"]
         log_filter_data = [
             r for r in semua_log
@@ -2273,7 +2283,7 @@ def main(page: ft.Page):
             grid(
                 card(
                     header_kartu(
-                        "Purchase Order PO-KOPI-001",
+                        f"Purchase Order {po_db.nomor_po}",
                         "Kepada: Roastery B (akun demo) · Bahan: Kopi Robusta Lampung",
                         kanan=badge(st["po"], status_w),
                         icon=ft.Icons.DESCRIPTION_OUTLINED,
@@ -2543,7 +2553,7 @@ def main(page: ft.Page):
         )
 
         pills = {
-            1: (str(len(st["nota_list"]) + len(DUMMY_NOTA_20)), TEAL),
+            1: (str(jml_nota()), TEAL),
             2: ("5", INFO),
             4: ("1", WARN) if st["po"] == "Menunggu izin" else (("✓", GOOD) if "Terkirim" in st["po"] else ("!", BAD)),
         }

@@ -1,3 +1,5 @@
 .flet
 build
 storage
+__pycache__
+.env
