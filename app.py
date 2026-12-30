@@ -1,8 +1,6 @@
 import asyncio
-import base64
 import os
 import re
-from datetime import datetime
 from decimal import Decimal as D, InvalidOperation
 from agent_service import ekstrak_nota_ai, buat_draf_po, putuskan_po, catat_log
 
@@ -90,69 +88,6 @@ def margin(jual: D, harga_kg: D, gram: D) -> tuple[D, D]:
 def rp(n) -> str:
     return "Rp" + f"{int(round(n)):,}".replace(",", ".")
 
-
-def _nota_item(waktu, bahan, supplier, qty, sat, harga, status, warna):
-    return {
-        "waktu": waktu,
-        "bahan": bahan,
-        "supplier": supplier,
-        "jumlah": f"{qty:g} {sat}",
-        "harga": rp(harga),
-        "total": rp(qty * harga),
-        "status": status,
-        "warna": warna,
-    }
-
-
-# Bagian data contoh riwayat nota
-DUMMY_NOTA_20 = [
-    _nota_item("23 Des", "Kopi Robusta", "Roastery A", 10, "kg", 165000, "Tinggi", BAD),
-    _nota_item("22 Des", "Fresh Milk", "Dairy Prima", 24, "L", 18000, "Hemat", GOOD),
-    _nota_item("21 Des", "Strawberry Puree", "Tani Segar Tanggamus", 5, "kg", 59000, "Hemat", GOOD),
-    _nota_item("20 Des", "Gula Aren", "Aren Liwa Asli", 15, "L", 28000, "Hemat", GOOD),
-    _nota_item("19 Des", "Arabika", "Roast Lab BDL", 3, "kg", 215000, "Normal", INFO),
-    _nota_item("18 Des", "Kopi Robusta", "Roastery A", 10, "kg", 165000, "Tinggi", BAD),
-    _nota_item("17 Des", "Fresh Milk", "Susu Mitra Lampung", 24, "L", 19500, "Normal", INFO),
-    _nota_item("16 Des", "Strawberry Puree", "Berry Supply ID", 4, "kg", 68000, "Tinggi", BAD),
-    _nota_item("15 Des", "Gula Aren", "Gula Nusantara", 10, "L", 30500, "Normal", INFO),
-    _nota_item("14 Des", "Fresh Milk", "FreshMart Grosir", 12, "L", 21000, "Tinggi", BAD),
-    _nota_item("13 Des", "Kopi Robusta", "Roastery C", 10, "kg", 138000, "Normal", INFO),
-    _nota_item("12 Des", "Gula Aren", "Aren Liwa Asli", 15, "L", 28000, "Hemat", GOOD),
-    _nota_item("11 Des", "Strawberry Puree", "Agri Buah Lampung", 5, "kg", 62500, "Normal", INFO),
-    _nota_item("10 Des", "Fresh Milk", "Dairy Prima", 24, "L", 18000, "Hemat", GOOD),
-    _nota_item("09 Des", "Arabika", "Roast Lab BDL", 2, "kg", 215000, "Normal", INFO),
-    _nota_item("08 Des", "Kopi Robusta", "Roastery B", 10, "kg", 135000, "Hemat", GOOD),
-    _nota_item("06 Des", "Gula Aren", "Sari Manis Grosir", 10, "L", 32000, "Tinggi", BAD),
-    _nota_item("05 Des", "Fresh Milk", "Susu Mitra Lampung", 24, "L", 19500, "Normal", INFO),
-    _nota_item("03 Des", "Strawberry Puree", "Tani Segar Tanggamus", 5, "kg", 59000, "Hemat", GOOD),
-    _nota_item("01 Des", "Kopi Robusta", "Roastery B", 10, "kg", 120000, "Hemat", GOOD),
-]
-
-# Bagian data contoh audit log dan keputusan
-DUMMY_LOG_20 = [
-    ["23 Des 13:40", "Draf PO-KOPI-001 dibuat (10 kg Robusta)", "Sistem", "Menunggu persetujuan pemilik", "Menunggu izin"],
-    ["23 Des 13:15", "Peringatan anomali margin Es Kopi Susu", "Agen", "Margin 45% (-5 pp dari target)", "Sistem"],
-    ["22 Des 17:20", "PO-SUSU-014 · 24 L Fresh Milk", "Telegram demo", "Dairy Prima · Rp462.000", "Terkirim"],
-    ["22 Des 09:10", "Verifikasi nota Fresh Milk selesai", "Sistem", "Harga efektif Rp18.000/L sesuai", "Terkirim"],
-    ["21 Des 16:05", "PO-STRW-009 · 5 kg Strawberry Puree", "Email demo", "Tani Segar Tanggamus · Rp310.000", "Terkirim"],
-    ["20 Des 14:30", "PO-AREN-011 · 15 L Gula Aren", "Email demo", "Aren Liwa Asli · Rp435.000", "Terkirim"],
-    ["19 Des 11:45", "PO-ARAB-004 · 3 kg Arabika", "Email demo", "Roast Lab BDL · Rp645.000", "Terkirim"],
-    ["18 Des 18:10", "Deteksi lonjakan Robusta +37,5%", "Sistem", "Roastery A naik Rp120rb → Rp165rb", "Sistem"],
-    ["18 Des 15:00", "PO-KOPI-000 · 10 kg Robusta (lama)", "Telegram demo", "Ditolak pemilik (harga terlalu tinggi)", "Ditolak"],
-    ["17 Des 10:25", "Cek takaran resep barista otomatis", "Agen", "Rata-rata tetap 20 g/cup (normal)", "Sistem"],
-    ["16 Des 13:50", "PO-STRW-008 · 4 kg Berry Supply ID", "Email demo", "Ditolak — beralih ke Tanggamus", "Ditolak"],
-    ["15 Des 16:30", "PO-AREN-010 · 10 L Gula Nusantara", "Email demo", "Total Rp320.000 (inc. ongkir)", "Terkirim"],
-    ["14 Des 11:10", "PO-SUSU-013 · 12 L FreshMart", "Telegram demo", "Pembelian darurat saat stok tipis", "Terkirim"],
-    ["13 Des 09:40", "Pembandingan 3 roastery selesai", "Agen", "Roastery B unggul Rp1.800.000/bln", "Sistem"],
-    ["12 Des 15:20", "PO-AREN-009 · 15 L Aren Liwa Asli", "Email demo", "Total Rp435.000 (inc. ongkir)", "Terkirim"],
-    ["11 Des 14:05", "PO-STRW-007 · 5 kg Agri Buah", "Email demo", "Total Rp335.000 (inc. ongkir)", "Terkirim"],
-    ["10 Des 10:00", "PO-SUSU-012 · 24 L Dairy Prima", "Telegram demo", "Total Rp462.000 (inc. ongkir)", "Terkirim"],
-    ["08 Des 16:15", "PO-KOPI-098 · 10 kg Roastery B", "Email demo", "Total Rp1.350.000 (terverifikasi)", "Terkirim"],
-    ["06 Des 12:30", "PO-AREN-008 · 10 L Sari Manis", "Email demo", "Ditolak — di atas patokan Rp28rb/L", "Ditolak"],
-    ["01 Des 09:00", "Snapshot awal bulan Desember 2026", "Sistem", "Baseline Robusta Rp120.000/kg", "Sistem"],
-]
-
-
 def parse_angka(raw: str | None, desimal: bool = False) -> D:
     """Bersihkan input angka format Indonesia (mis. 'Rp165.000' atau '10,5')."""
     s = (raw or "").strip().lower()
@@ -169,29 +104,6 @@ def parse_angka(raw: str | None, desimal: bool = False) -> D:
     else:
         s = s.replace(".", "").replace(",", "")
     return D(s)
-
-
-def ekstrak_demo(teks_input: str) -> dict[str, str]:
-    """Parser sederhana untuk mode demo saat OPENAI_API_KEY belum diisi."""
-    t = (teks_input or "").strip()
-    hasil = {"bahan": "", "supplier": "", "jumlah": "", "harga_per_satuan": ""}
-    if not t:
-        return hasil
-    m_qty = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:kg|liter|l)\b", t, re.I)
-    if m_qty:
-        hasil["jumlah"] = m_qty.group(1).replace(",", ".")
-    m_hrg = re.search(r"rp\s*([\d.]+)", t, re.I)
-    if m_hrg:
-        hasil["harga_per_satuan"] = m_hrg.group(1).replace(".", "")
-    parts = [p.strip() for p in re.split(r",(?!\d)", t) if p.strip()]
-    if parts:
-        bahan_kandidat = re.sub(r"\d+(?:[.,]\d+)?\s*(?:kg|liter|l)\b", "", parts[0], flags=re.I).strip()
-        if bahan_kandidat:
-            hasil["bahan"] = bahan_kandidat
-    if len(parts) >= 3:
-        hasil["supplier"] = parts[2]
-    return hasil
-
 
 # Bagian komponen UI
 def teks(v, size=14, color=INK, bold=False, medium=False, **kw):
@@ -391,12 +303,10 @@ def main(page: ft.Page):
         "qty": 10,
         "kanal": "Email demo",
         "editing_qty": False,
-        "log": [],
         "pilih": "135000",
         "foto": None,
         "foto_nama": None,
         "verif": False,
-        "nota_list": [],
         "nota_filter": "Semua",
         "nota_q": "",
         "nota_page": 0,
@@ -1029,13 +939,8 @@ def main(page: ft.Page):
 
     def isi_contoh(teks_contoh: str):
         f_teks.value = teks_contoh
-        d = ekstrak_demo(teks_contoh)
-        f_bahan.value = d["bahan"]
-        f_supplier.value = d["supplier"]
-        f_jumlah.value = d["jumlah"]
-        f_harga.value = d["harga_per_satuan"]
-        update_preview()
-        set_info("Contoh nota dimuat. Silakan periksa lalu klik 'Simpan nota'.", INFO)
+        # Tunggu user klik "Ekstrak data" untuk parse
+        set_info("Contoh nota dimuat. Klik 'Ekstrak data' untuk parse otomatis.", INFO)
         page.update()
 
     async def pilih_file(e):
@@ -2507,7 +2412,7 @@ def main(page: ft.Page):
             padding=ft.Padding.only(left=6, right=10, top=10, bottom=10),
             ink=True,
             animate=ANIM_FAST,
-            on_click=lambda e, i=idx: pindah(i),
+            on_click=lambda e, menu_idx=idx: pindah(menu_idx),
         )
         if not aktif:
             def _hover_nav(e, c=ct, ic_c=ikon_ctl, l_c=lbl_ctl):
