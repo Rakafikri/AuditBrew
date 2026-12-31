@@ -7,7 +7,7 @@ from agent_service import ekstrak_nota_ai, buat_draf_po, putuskan_po, catat_log
 import flet as ft
 import flet_map as fm
 from pydantic import BaseModel, Field, ValidationError
-from database import Nota as DBNota, PO as DBPO, AuditLog as DBAuditLog, get_session, create_db_and_tables
+from database import Nota as DBNota, PO as DBPO, AuditLog as DBAuditLog, get_session, create_db_and_tables, hapus_semua_data
 from sqlmodel import select
 
 # Bagian identitas aplikasi
@@ -801,16 +801,16 @@ def main(page: ft.Page):
     # Bagian input nota
     f_teks = gaya_input(
         "Teks atau isi CSV",
-        "Kopi Robusta 10 kg, Rp165.000/kg, Roastery A",
+        "",
         multiline=True,
         min_lines=3,
         max_lines=5,
         hint_text="Contoh: Fresh Milk 12 L, Rp18.000/L, Dairy Prima",
     )
-    f_bahan = gaya_input("Bahan", "Kopi Robusta")
-    f_supplier = gaya_input("Supplier", "Roastery A")
-    f_jumlah = gaya_input("Jumlah (kg / L)", "10", keyboard_type=ft.KeyboardType.NUMBER)
-    f_harga = gaya_input("Harga per satuan (angka)", "165000", prefix=teks("Rp ", 13, MUT), keyboard_type=ft.KeyboardType.NUMBER)
+    f_bahan = gaya_input("Bahan", "", hint_text="mis. Kopi Robusta")
+    f_supplier = gaya_input("Supplier", "", hint_text="mis. Roastery A")
+    f_jumlah = gaya_input("Jumlah (kg / L)", "", hint_text="mis. 10", keyboard_type=ft.KeyboardType.NUMBER)
+    f_harga = gaya_input("Harga per satuan (angka)", "", hint_text="mis. 165000", prefix=teks("Rp ", 13, MUT), keyboard_type=ft.KeyboardType.NUMBER)
     isian = [f_bahan, f_supplier, f_jumlah, f_harga]
 
     PATOKAN_HARGA = [
@@ -824,7 +824,7 @@ def main(page: ft.Page):
     ]
 
     lbl_file = teks("Belum ada berkas dipilih (opsional: JPG, PNG, CSV)", 12, MUT)
-    preview_total = teks("Rp1.650.000", 20, WINE, bold=True)
+    preview_total = teks("—", 20, MUT, bold=True)
     lbl_cek_hrg = teks("", 12.5, INK, medium=True)
     lbl_cek_sub = teks("", 11.5, MUT)
     box_cek_hrg = ft.Container(
@@ -979,8 +979,8 @@ def main(page: ft.Page):
             # Masukkan hasil AI ke form (Human in the Loop: user bisa koreksi)
             f_bahan.value = data.get("bahan", "")
             f_supplier.value = data.get("supplier", "")
-            f_jumlah.value = str(data.get("jumlah", ""))
-            f_harga.value = str(data.get("harga_per_satuan", ""))
+            f_jumlah.value = f"{float(data.get('jumlah', 0)):g}"
+            f_harga.value = str(int(round(float(data.get('harga_per_satuan', 0)))))
             
             update_preview()
             set_info("Ekstraksi AI selesai. Silakan periksa sebelum simpan.", GOOD)
@@ -1996,7 +1996,6 @@ def main(page: ft.Page):
             kirim.disabled = selesai or not ok
             if e:
                 page.update()
-
         def putuskan(status):
             if st["po"] != "Menunggu izin":
                 return
@@ -2049,6 +2048,29 @@ def main(page: ft.Page):
             st["log_page"] = 0
             toast("Verifikasi selesai — margin pulih ke 48,3%", GOOD)
             render()
+
+        def reset_dev(e):
+            def ya(ev):
+                page.pop_dialog()
+                hapus_semua_data()
+                po_baru = buat_draf_po("Kopi Robusta", "Roastery B", 10, HARGA_ROASTERY_B, ONGKIR_B)
+                catat_log("Snapshot awal bulan Desember 2026", "Sistem", "Baseline Robusta Rp120.000/kg", "Sistem")
+                st.update(po_id=po_baru.id, po=po_baru.status, qty=int(po_baru.jumlah),
+                          verif=False, nota_page=0, log_page=0)
+                toast("Database dikosongkan (mode dev)", WARN)
+                render()
+
+            page.show_dialog(
+                ft.AlertDialog(
+                    modal=True,
+                    title=ft.Text("Kosongkan database?"),
+                    content=ft.Text("Semua nota, PO, dan audit log akan dihapus permanen. Cocok buat reset saat dev."),
+                    actions=[
+                        ft.TextButton("Batal", on_click=lambda ev: page.pop_dialog()),
+                        tombol("Ya, kosongkan", ya, danger=True),
+                    ],
+                )
+            )
 
         qty.on_change = cek
         cek()
@@ -2295,6 +2317,7 @@ def main(page: ft.Page):
                 header_kartu(
                     f"Audit Log ({len(semua_log)} catatan)",
                     "Riwayat lengkap PO, keputusan pemilik & aktivitas otomatis agen",
+                    kanan=tombol("Kosongkan DB (dev)", reset_dev, danger=True, icon=ft.Icons.DELETE_SWEEP_OUTLINED),
                     icon=ft.Icons.HISTORY_ROUNDED,
                 ),
                 ft.Row(

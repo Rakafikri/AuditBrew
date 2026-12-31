@@ -1,7 +1,7 @@
 import os
 from datetime import datetime
 from typing import Optional
-from sqlmodel import SQLModel, Field, create_engine, Session, select
+from sqlmodel import SQLModel, Field, create_engine, Session, select, delete
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,6 +21,14 @@ def create_db_and_tables():
 def get_session():
     with Session(engine) as session:
         yield session
+
+def hapus_semua_data():
+    "Khusus dev: kosongkan semua tabel tanpa drop schema."
+    with Session(engine) as s:
+        s.execute(delete(Nota))
+        s.execute(delete(PO))
+        s.execute(delete(AuditLog))
+        s.commit()
 
 # ==================
 # Model Database
