@@ -2,7 +2,7 @@ import asyncio
 import os
 import re
 from decimal import Decimal as D, InvalidOperation
-from agent_service import ekstrak_nota_ai, buat_draf_po, putuskan_po, catat_log
+from agent_service import ekstrak_nota_ai, buat_draf_po, putuskan_po, catat_log, tanya_data_database
 
 import flet as ft
 import flet_map as fm
@@ -338,6 +338,7 @@ def main(page: ft.Page):
         ("Supplier", ft.Icons.STOREFRONT_OUTLINED, ft.Icons.STOREFRONT_ROUNDED, "Bandingkan supplier bahan kedai kopi & simulasi margin"),
         ("Jejak Agen", ft.Icons.ROUTE_OUTLINED, ft.Icons.ROUTE_ROUNDED, "Alur penalaran deteksi anomali biaya bahan kopi"),
         ("Persetujuan", ft.Icons.VERIFIED_USER_OUTLINED, ft.Icons.VERIFIED_USER_ROUNDED, "Tinjau Purchase Order & verifikasi hasil"),
+        ("Tanya Agen", ft.Icons.CHAT_OUTLINED, ft.Icons.CHAT_ROUNDED, "Tanya data nota & PO dalam bahasa sehari-hari"),
     ]
 
     def toast(pesan, warna=TEAL):
@@ -2331,7 +2332,95 @@ def main(page: ft.Page):
             ),
         ]
 
-    halaman = [ringkasan, nota, supplier, jejak, persetujuan]
+    # Bagian tanya agen
+    st["chat"] = []
+    st["chat_busy"] = False
+
+    async def kirim_tanya(e):
+        q = (f_tanya.value or "").strip()
+        if not q or st["chat_busy"]:
+            return
+        konteks = "\n".join(f"{r}: {t}" for r, t in st["chat"][-4:])
+        st["chat_busy"] = True
+        st["chat"].append(("user", q))
+        f_tanya.value = ""
+        render()
+        try:
+            jawab = await tanya_data_database(q, konteks)
+        except Exception as err:
+            jawab = f"Gagal menjawab: {err}. Pastikan LM Studio aktif."
+        st["chat"].append(("agen", jawab))
+        st["chat_busy"] = False
+        render()
+
+    def isi_tanya(teks_tanya):
+        f_tanya.value = teks_tanya
+        page.update()
+
+    def bubble(role, isi_teks):
+        agen = role == "agen"
+        return ft.Container(
+            ft.Column(
+                [
+                    teks("Agen" if agen else "Kamu", 10.5, MUT, medium=True),
+                    teks(isi_teks, 13, INK),
+                ],
+                spacing=3,
+                horizontal_alignment=ft.CrossAxisAlignment.START if agen else ft.CrossAxisAlignment.END,
+            ),
+            bgcolor=SOFT if agen else "#EFF4FF",
+            border=ft.Border.all(1, LINE),
+            border_radius=12,
+            padding=12,
+            expand=True,
+        )
+
+    f_tanya = gaya_input(
+        "Tanya data nota / PO…",
+        "",
+        expand=True,
+        hint_text='mis. "berapa total belanja Kopi Robusta?"',
+        on_submit=kirim_tanya,
+    )
+
+    def tanya():
+        isi_log = [ft.Row([bubble(r, t)]) for r, t in st["chat"]]
+        if st["chat_busy"]:
+            isi_log.append(ft.Row([teks("Agen sedang menyusun query & jawaban…", 12, MUT, italic=True)]))
+        if not isi_log:
+            isi_log = [ft.Container(
+                teks("Belum ada percakapan. Coba pertanyaan contoh di atas, atau ketik sendiri.", 12.5, MUT),
+                alignment=ft.Alignment.CENTER, expand=True,
+            )]
+        return [
+            card(
+                header_kartu(
+                    "Tanya Agen",
+                    "Jawaban dirakit dari query SQL read-only ke database (SELECT + LIMIT 50)",
+                    icon=ft.Icons.CHAT_OUTLINED,
+                ),
+                ft.Row(
+                    [
+                        ft.TextButton("Total belanja Robusta?", on_click=lambda e: isi_tanya("Berapa total belanja Kopi Robusta?")),
+                        ft.TextButton("PO menunggu izin?", on_click=lambda e: isi_tanya("Ada berapa PO yang masih menunggu izin?")),
+                        ft.TextButton("Harga rata-rata per supplier?", on_click=lambda e: isi_tanya("Supplier mana dengan harga rata-rata tertinggi?")),
+                    ],
+                    wrap=True,
+                    spacing=2,
+                ),
+                ft.Container(
+                    ft.Column(isi_log, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True),
+                    height=380, border=ft.Border.all(1, LINE), border_radius=12, padding=12,
+                ),
+                ft.Row(
+                    [f_tanya, tombol("Kirim", kirim_tanya, True, icon=ft.Icons.SEND_ROUNDED, disabled=st["chat_busy"])],
+                    spacing=10,
+                ),
+                spacing=12,
+            ),
+        ]
+
+    halaman = [ringkasan, nota, supplier, jejak, persetujuan, tanya]
 
     # Bagian kerangka responsif
     HEADER_H = 76

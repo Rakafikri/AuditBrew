@@ -157,31 +157,68 @@ def putuskan_po(po_id: int, setuju: bool, kanal: str = "Email demo") -> PO | Non
 _BAHAYA = re.compile(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY)\b", re.I)
 
 
-async def tanya_data_database(pertanyaan: str) -> str:
-    sql = (await _panggil_llm(
-        f"Ubah pertanyaan jadi SQL SELECT untuk skema:\n{SKEMA_DB}\n"
-        f"Pertanyaan: {pertanyaan}\nBalas HANYA query SQL, tanpa markdown.",
-        "Kamu generator SQL read-only. Hanya SELECT.",
-        temperature=0.0,
-    )).strip().strip("`")
-    if sql.lower().startswith("sql"):
-        sql = sql[3:]
-    sql = sql.strip().rstrip(";")
-    if not sql.lower().startswith("select") or _BAHAYA.search(sql) or ";" in sql:
-        return "Maaf, saya hanya bisa menjawab pertanyaan baca-data (SELECT)."
-    if "limit" not in sql.lower():
-        sql += " LIMIT 50"
+def _katalog_nilai() -> str:
+    """Nilai distinct bahan/supplier biar LLM matching fuzzy & bisa tanya balik."""
     try:
         with Session(engine) as s:
-            rows = s.exec(text(sql)).fetchall()
-        data = [dict(r._mapping) for r in rows]
-    except Exception as e:
-        return f"Query gagal dijalankan: {e}"
-    if not data:
-        return "Tidak ada data yang cocok dengan pertanyaan itu di database."
-    return await _panggil_llm(
-        f"Pertanyaan user: {pertanyaan}\nHasil query (JSON): {json.dumps(data, default=str)}\n"
-        "Jawab singkat, padat, dalam bahasa Indonesia. Format Rupiah untuk angka uang.",
-        "Kamu analis data UMKM. Jawab hanya berdasarkan data yang diberikan.",
-        temperature=0.3,
+            bahan = [r[0] for r in s.exec(text("SELECT DISTINCT bahan FROM nota LIMIT 20"))]
+            sup = [r[0] for r in s.exec(text("SELECT DISTINCT supplier FROM nota LIMIT 20"))]
+    except Exception:
+        return "(gagal baca katalog)"
+    if not bahan and not sup:
+        return "(database masih kosong)"
+    return f"bahan: {bahan}\nsupplier: {sup}"
+
+
+def _bersih_sql(raw: str) -> str:
+    s = raw.strip().strip("`")
+    if s.lower().startswith("sql"):
+        s = s[3:]
+    return s.strip().rstrip(";").strip()
+
+
+async def tanya_data_database(pertanyaan: str, konteks: str = "") -> str:
+    katalog = _katalog_nilai()
+    system = (
+        "Kamu agen data UMKM. Balas HANYA satu dari dua format:\n"
+        "SQL: <query SELECT tunggal>\n"
+        "TANYA: <pertanyaan klarifikasi singkat ke user>\n"
+        "Aturan SQL: hanya SELECT; filter teks WAJIB LOWER(kolom) LIKE LOWER('%kata%') "
+        "agar tidak case-sensitive; pakai nilai persis dari katalog bila cocok; "
+        "bila pertanyaan ambigu (mis. 'kopi' padahal ada beberapa jenis), balas TANYA."
     )
+    umpan = (
+        f"Skema:\n{SKEMA_DB}\nNilai tersedia di DB:\n{katalog}\n"
+        f"Konteks percakapan sebelumnya:\n{konteks or '-'}\n"
+        f"Pertanyaan user: {pertanyaan}"
+    )
+    for _ in range(3):
+        keluar = (await _panggil_llm(umpan, system, temperature=0.0)).strip()
+        if keluar.upper().startswith("TANYA:"):
+            return keluar[6:].strip()
+        sql = _bersih_sql(keluar)
+        if not sql.lower().startswith("select") or _BAHAYA.search(sql) or ";" in sql:
+            return "Maaf, saya hanya bisa menjawab pertanyaan baca-data (SELECT)."
+        if "limit" not in sql.lower():
+            sql += " LIMIT 50"
+        try:
+            with Session(engine) as s:
+                rows = s.exec(text(sql)).fetchall()
+            data = [dict(r._mapping) for r in rows]
+        except Exception as e:
+            umpan = f"Query gagal: {e}\nQuery: {sql}\nPerbaiki (SQL:) atau tanya user (TANYA:)."
+            continue
+        if data:
+            return await _panggil_llm(
+                f"Pertanyaan user: {pertanyaan}\nHasil query (JSON): {json.dumps(data, default=str)}\n"
+                "Jawab singkat, padat, bahasa Indonesia. Format Rupiah untuk uang.",
+                "Kamu analis data UMKM. Jawab hanya berdasarkan data yang diberikan.",
+                temperature=0.3,
+            )
+        umpan = (
+            f"Query sebelumnya: {sql}\nHasil: 0 baris.\nNilai tersedia di DB:\n{katalog}\n"
+            f"Pertanyaan user: {pertanyaan}\nKonteks:\n{konteks or '-'}\n"
+            "Coba query lain yang lebih longgar (SQL:), atau jika ambigu/tidak ada, "
+            "tanya user pilihan yang tersedia (TANYA:)."
+        )
+    return f"Belum ketemu setelah beberapa percobaan. Data yang tersedia: {katalog}"
